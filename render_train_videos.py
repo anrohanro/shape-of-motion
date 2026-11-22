@@ -41,6 +41,8 @@ def guess_data_cls(data: dict, data_type: str | None):
         return CustomDataConfig
     if data.get("camera_type") == "original":
         return NvidiaDataConfig
+    if "split" in data and "depth_type" in data:  # iPhone / DyCheck (camera_type "refined")
+        return iPhoneDataConfig
     raise ValueError("Could not infer data type; pass --data-type")
 
 
