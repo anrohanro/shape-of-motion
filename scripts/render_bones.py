@@ -14,6 +14,9 @@ static background mid grey.
 Usage:
   python scripts/render_bones.py --work-dir outputs/long_tv0.1_joint
   python scripts/render_bones.py --work-dir outputs/long_baseline --prior.bone-tau 0.2
+  # a specific checkpoint, with an "epoch N | M bones" label on every frame:
+  python scripts/render_bones.py --work-dir outputs/yoga2_ours \
+      --ckpt outputs/yoga2_ours/checkpoints/epoch_0150.ckpt --out-name bones_epoch_0150
 """
 
 import os
@@ -46,12 +49,35 @@ DISTINCT = np.array([
 ]) / 255.0
 
 
+def draw_label(frame: np.ndarray, text: str) -> np.ndarray:
+    from PIL import Image, ImageDraw, ImageFont
+
+    im = Image.fromarray(frame)
+    d = ImageDraw.Draw(im)
+    size = max(14, frame.shape[0] // 22)
+    try:
+        font = ImageFont.truetype("DejaVuSans-Bold.ttf", size)
+    except OSError:
+        font = ImageFont.load_default()
+    xy = (frame.shape[1] // 2 + 6, 4)  # top-left of the bones panel
+    x0, y0, x1, y1 = d.textbbox(xy, text, font=font)
+    d.rectangle((x0 - 4, y0 - 3, x1 + 4, y1 + 3), fill=(0, 0, 0))
+    d.text(xy, text, fill=(255, 255, 255), font=font)
+    return np.asarray(im)
+
+
 @dataclass
 class Args:
     work_dir: str
     data_type: str | None = None
     prior: PriorConfig = field(default_factory=PriorConfig)
     stills: tuple[int, ...] = (0, 69, 138, 207)
+    # checkpoint to load (default <work_dir>/checkpoints/last.ckpt)
+    ckpt: str | None = None
+    # output folder name under <work_dir>/videos/
+    out_name: str = "bones"
+    # draw "epoch N | M bones" in the top-left corner of every frame
+    label: bool = True
 
 
 @torch.no_grad()
@@ -66,8 +92,8 @@ def main(args: Args):
     _, video_view, _, _ = get_train_val_datasets(data_cls(**data), load_val=False)
     assert video_view is not None, "this data type has no video view"
 
-    ckpt = torch.load(f"{args.work_dir}/checkpoints/last.ckpt", map_location="cpu",
-                      weights_only=False)
+    ckpt_path = args.ckpt or f"{args.work_dir}/checkpoints/last.ckpt"
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     model = SceneModel.init_from_state_dict(ckpt["model"]).to(device)
     model.use_2dgs = train_cfg.get("use_2dgs", False)
     model.training = False
@@ -98,13 +124,16 @@ def main(args: Args):
     colors = torch.from_numpy(palette[lab]).float().to(device)
     colors = torch.cat([colors, torch.full((model.bg.num_gaussians, 3), 0.5, device=device)])
 
-    out = osp.join(args.work_dir, "videos", "bones")
+    out = osp.join(args.work_dir, "videos", args.out_name)
+    text = f"epoch {ckpt.get('epoch', '?')} | {int(valid.sum())} bones"
     os.makedirs(out, exist_ok=True)
     frames = []
     for i, batch in enumerate(tqdm(DataLoader(video_view, batch_size=1), desc="Rendering bones")):
         t, w2c, K, img = (batch[k][0].to(device) for k in ("ts", "w2cs", "Ks", "imgs"))
         r = model.render(t, w2c[None], K[None], img.shape[-2::-1], colors_override=colors)
         frame = (torch.cat([img, r["img"][0]], dim=1).clamp(0, 1) * 255).to(torch.uint8).cpu().numpy()
+        if args.label:
+            frame = draw_label(frame, text)
         frames.append(frame)
         if i in args.stills:
             iio.imwrite(osp.join(out, f"frame_{i:04d}.png"), frame)

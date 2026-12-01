@@ -31,6 +31,7 @@ from flow3d.relational_prior import (  # noqa: E402
     JOINT_NAMES,
     STATIC,
     RelationalPrior,
+    bone_consistency,
     bone_mean_weights,
     charbonnier_tv,
     merge_score,
@@ -167,6 +168,16 @@ def main(args: Args):
         "tau": args.prior.bone_tau,
         "n_min": args.prior.bone_n_min,
     }
+    # Same-weights-within-bone check: L1 distance of members from their bone
+    # mean (0 = one rigid motion per bone, 2 = completely different).
+    _, spread_all = bone_consistency(w, bones.labels, bones.num_bones)
+    wbar_all = bone_mean_weights(w, bones.labels, bones.num_bones)
+    dist = (w - wbar_all[bones.labels]).abs().sum(-1)
+    in_valid = bones.valid[bones.labels]
+    big = int(torch.argmax(bones.sizes))
+    report["bones"]["spread_l1_mean_all"] = float(spread_all)
+    report["bones"]["spread_l1_mean_valid"] = float(dist[in_valid].mean()) if in_valid.any() else None
+    report["bones"]["spread_l1_largest_median"] = float(dist[bones.labels == big].median())
     joints = []
     if bones.pairs.shape[0] > 0:
         sol, res_n, cls = prior.joint_terms(model)
@@ -230,6 +241,10 @@ def main(args: Args):
               f">5%: {r['frac_gt_5pct']:.1%}")
     print(f"bones: M={Bn['num_bones']} valid={Bn['num_valid']} largest="
           f"{Bn['largest_sizes'][:10]}")
+    sv = Bn["spread_l1_mean_valid"]
+    print(f"within-bone weight spread (L1 to bone mean): valid bones mean="
+          f"{'n/a' if sv is None else f'{sv:.3f}'}  largest bone median="
+          f"{Bn['spread_l1_largest_median']:.3f}")
     print(f"joints: {report['joint_class_counts']}")
     for j in sorted(joints, key=lambda j: -j["contact_count"])[:15]:
         ms = f" merge={j['merge_score']:.3f}" if "merge_score" in j else ""

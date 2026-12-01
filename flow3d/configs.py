@@ -77,6 +77,11 @@ class PriorConfig:
     tv_max_dist_factor: float = 3.0
     tv_start_epoch: int = 0
     knn_every_epochs: int = 10
+    # Same weights within each bone (one bone = one rigid motion):
+    # mean_i Charbonnier_L1(w_i - stopgrad(wbar_bone(i))).
+    w_bone: float = 0.0
+    bone_start_epoch: int = 150  # after densify/cull stops, like joints
+    bone_eps: float = 1e-3
     # Level 2: joints between adjacent bones.
     w_joint: float = 0.0
     w_hinge: float = 0.0

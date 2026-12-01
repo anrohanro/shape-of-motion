@@ -25,6 +25,7 @@ from flow3d.relational_prior import (  # noqa: E402
     JOINT_RIGID,
     STATIC,
     RelationalPrior,
+    bone_consistency,
     bone_mean_weights,
     build_knn_edges,
     charbonnier_tv,
@@ -415,6 +416,89 @@ def test_bone_mean_weights():
     lab = torch.tensor([0, 0, 1])
     wb = bone_mean_weights(w, lab, 2)
     assert torch.allclose(wb, torch.tensor([[0.5, 0.5], [0.5, 0.5]]))
+
+
+def test_bone_consistency_zero_iff_equal_and_grad_to_mean():
+    lab = torch.tensor([0, 0, 0, 1, 1])
+    w_eq = torch.tensor([[0.2, 0.8]] * 3 + [[0.9, 0.1]] * 2, dtype=DT)
+    loss, spread = bone_consistency(w_eq, lab, 2)
+    assert loss.item() < 1e-12 and spread.item() < 1e-12
+    w = torch.tensor(
+        [[0.1, 0.9], [0.3, 0.7], [0.2, 0.8], [0.9, 0.1], [0.9, 0.1]], dtype=DT,
+        requires_grad=True,
+    )
+    loss, spread = bone_consistency(w, lab, 2)
+    assert loss.item() > 0 and abs(spread.item() - (0.2 + 0.2 + 0) / 5) < 1e-9
+    loss.backward()
+    wbar0 = w.detach()[:3].mean(0)
+    # Stop-grad mean: each member's gradient points away from its bone mean
+    # (descent pulls it in), members already at the mean get ~0 gradient.
+    d = w.detach() - torch.cat([wbar0.expand(3, 2), w.detach()[3:]])
+    assert ((w.grad * d)[:2].sum(-1) > 0).all(), (w.grad, d)
+    assert w.grad[2].abs().max() < 1e-9 and w.grad[3:].abs().max() < 1e-9
+
+
+def test_bone_consistency_makes_bone_rigid():
+    """Descent on logits drives one bone's members to a single blended SE(3)."""
+    g = torch.Generator().manual_seed(0)
+    T, B, n = 6, 4, 64
+    rots = torch.stack([
+        rmat_to_cont_6d(roma.rotvec_to_rotmat(torch.randn(T, 3, generator=g)))
+        for _ in range(B)
+    ])
+    mb = MotionBases(rots, torch.randn(B, T, 3, generator=g) * 0.1)
+    logits = torch.nn.Parameter(torch.randn(n, B, generator=g, dtype=torch.float32))
+    lab = torch.zeros(n, dtype=torch.long)
+    ts = torch.arange(T)
+
+    def tf_spread():
+        with torch.no_grad():
+            tf = mb.compute_transforms(ts, torch.softmax(logits, -1))  # (n,T,3,4)
+            return (tf - tf.mean(0, keepdim=True)).abs().mean().item()
+
+    before = tf_spread()
+    opt = torch.optim.Adam([logits], lr=0.05)
+    for _ in range(300):
+        opt.zero_grad()
+        loss, spread = bone_consistency(torch.softmax(logits, -1), lab, 1)
+        loss.backward()
+        opt.step()
+    after = tf_spread()
+    assert spread.item() < 0.02, spread
+    assert after < 0.05 * before, (before, after)
+
+
+def test_bone_term_end_to_end_alone_and_stale_labels():
+    model = _toy_scene(with_bg=False)
+    cfg = PriorConfig(w_bone=1.0, bone_start_epoch=0, bone_n_min=50)
+    prior = RelationalPrior(cfg, model.num_frames)
+    assert prior.enabled and not prior.use_joints and not prior.use_tv
+    # Not active before its start epoch.
+    cfg2 = PriorConfig(w_bone=1.0, bone_start_epoch=5)
+    loss0, st0 = RelationalPrior(cfg2, model.num_frames).loss(model, epoch=4)
+    assert loss0.item() == 0 and st0 == {}
+    # Toy blocks are one-hot per block -> already consistent.
+    loss, stats = prior.loss(model, epoch=0, global_step=10**6)
+    assert stats["train/num_valid_bones"] == 2 and stats["train/bone_spread_l1"] < 1e-3
+    assert "train/joint_loss" not in stats and "train/tv_loss" not in stats
+    # Perturb block 0's logits so its members disagree.
+    n0 = int((prior.bones.labels == prior.bones.labels[0]).sum())
+    with torch.no_grad():
+        model.fg.params["motion_coefs"][:n0, 1] += torch.linspace(0, 24, n0)  # w moves from basis 0 to 1
+    # Keep the existing bones (no mark_dirty): a rebuild would correctly split
+    # the now-inconsistent block at tau, which is not what is tested here.
+    loss, stats = prior.loss(model, epoch=0, global_step=10**6)
+    assert loss.item() > 0.05, stats
+    loss.backward()
+    gr = model.fg.params["motion_coefs"].grad
+    assert gr is not None and torch.isfinite(gr).all() and gr.abs().sum() > 0
+    # Shrink fg without mark_dirty: labels must be rebuilt to the new size.
+    n_half = model.num_fg_gaussians // 2
+    for k2 in ("means", "quats", "scales", "colors", "opacities", "motion_coefs"):
+        model.fg.params[k2] = torch.nn.Parameter(model.fg.params[k2].data[:n_half])
+    loss, stats = prior.loss(model, epoch=0, global_step=10**6)
+    assert prior.bones.labels.shape[0] == model.num_fg_gaussians
+    assert torch.isfinite(loss)
 
 
 def test_checkpoint_back_compat():

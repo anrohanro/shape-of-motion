@@ -254,6 +254,24 @@ def bone_mean_weights(w: Tensor, labels: Tensor, num_bones: int) -> Tensor:
     return sums / cnt[:, None]
 
 
+def bone_consistency(
+    w: Tensor, labels: Tensor, num_bones: int, eps: float = 1e-3
+) -> tuple[Tensor, Tensor]:
+    """Same weights within each bone: mean_i sum_b sqrt(d^2+eps^2) - eps with
+    d = w_i - stopgrad(wbar_bone(i)).
+
+    Gaussians sharing one weight vector get the identical blended SE(3), so a
+    bone with zero spread moves exactly rigidly. The bone mean is a fixed
+    target (stop-grad): every member is pulled towards the current consensus,
+    with no fan-in gradient through the mean. Returns (loss, mean L1 spread).
+    """
+    wbar = bone_mean_weights(w.detach(), labels, num_bones)
+    d = w - wbar[labels]
+    loss = (torch.sqrt(d * d + eps * eps) - eps).sum(-1).mean()
+    spread = d.detach().abs().sum(-1).mean()
+    return loss, spread
+
+
 # --------------------------------------------------------------------------- #
 # Level 2: joints
 # --------------------------------------------------------------------------- #
@@ -372,8 +390,12 @@ class RelationalPrior:
         return self.cfg.w_joint > 0 or self.cfg.w_hinge > 0
 
     @property
+    def use_bone(self) -> bool:
+        return self.cfg.w_bone > 0
+
+    @property
     def enabled(self) -> bool:
-        return self.use_tv or self.use_joints
+        return self.use_tv or self.use_joints or self.use_bone
 
     def mark_dirty(self):
         """Call after any op that reorders / resizes fg Gaussians."""
@@ -458,7 +480,11 @@ class RelationalPrior:
 
     def _maybe_rebuild_bones(self, model, epoch: int, global_step: int | None):
         due = epoch - self.last_bone_epoch >= self.cfg.bone_every_epochs
-        if not (self.bones is None or self.bones_dirty or due):
+        stale = (
+            self.bones is not None
+            and self.bones.labels.shape[0] != model.num_fg_gaussians
+        )
+        if not (self.bones is None or self.bones_dirty or due or stale):
             return
         if global_step is not None and global_step < self.stop_control_steps:
             guru.warning(
@@ -522,7 +548,8 @@ class RelationalPrior:
         stats: dict = {}
         want_tv = self.use_tv and epoch >= cfg.tv_start_epoch
         want_joint = self.use_joints and epoch >= cfg.joint_start_epoch
-        if not (want_tv or want_joint):
+        want_bone = self.use_bone and epoch >= cfg.bone_start_epoch
+        if not (want_tv or want_joint or want_bone):
             return total, stats
 
         self._maybe_rebuild_knn(model, epoch)
@@ -533,11 +560,22 @@ class RelationalPrior:
             total = total + cfg.w_tv * tv
             stats["train/tv_loss"] = tv.item()
 
-        if want_joint:
+        if want_joint or want_bone:
             self._maybe_rebuild_bones(model, epoch, global_step)
             stats["train/num_bones"] = float(self.bones.num_bones)
             stats["train/num_valid_bones"] = float(self.bones.valid.sum())
             stats["train/num_joint_pairs"] = float(self.bones.pairs.shape[0])
+
+        if want_bone:
+            bl, spread = bone_consistency(
+                model.fg.get_coefs(), self.bones.labels, self.bones.num_bones,
+                cfg.bone_eps,
+            )
+            total = total + cfg.w_bone * bl
+            stats["train/bone_loss"] = bl.item()
+            stats["train/bone_spread_l1"] = spread.item()
+
+        if want_joint:
             if self.bones.pairs.shape[0] > 0:
                 sol, res_n, cls = self.joint_terms(model)
                 jl = geman_mcclure(res_n, cfg.gm_c).mean()

@@ -76,6 +76,9 @@ class TrainConfig:
     num_dl_workers: int = 4
     validate_every: int = 50
     save_videos_every: int = 50
+    # >0: after every N completed epochs (and after the last one) save
+    # checkpoints/epoch_XXXX.ckpt and refresh last.ckpt.
+    save_ckpt_every: int = 0
     use_2dgs: bool = False
     # Skip all training-video rendering (it can OOM the host); render later
     # with render_train_videos.py.
@@ -162,6 +165,16 @@ def main(cfg: TrainConfig):
             batch = to_device(batch, device)
             loss = trainer.train_step(batch)
             pbar.set_description(f"Loss: {loss:.6f}")
+
+        done = epoch + 1
+        if cfg.save_ckpt_every > 0 and (
+            done % cfg.save_ckpt_every == 0 or done == cfg.num_epochs
+        ):
+            # epoch field = next epoch to run, so resuming from it continues correctly
+            trainer.set_epoch(done)
+            trainer.save_checkpoint(f"{cfg.work_dir}/checkpoints/epoch_{done:04d}.ckpt")
+            trainer.save_checkpoint(f"{cfg.work_dir}/checkpoints/last.ckpt")
+            trainer.set_epoch(epoch)
 
         if validator is not None:
             if (epoch > 0 and epoch % cfg.validate_every == 0) or (
