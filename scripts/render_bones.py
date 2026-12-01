@@ -104,8 +104,24 @@ def main(args: Args):
     sizes = bones.sizes.cpu().numpy()
     valid = bones.valid.cpu().numpy()
 
+    header = (f"tau={args.prior.bone_tau} n_min={args.prior.bone_n_min} "
+              f"bones={bones.num_bones} valid={int(valid.sum())}")
+    small_note = f"smaller than n_min={args.prior.bone_n_min}"
+    text = f"epoch {ckpt.get('epoch', '?')} | {int(valid.sum())} bones"
+    render_labels(model, video_view, bones.labels.cpu().numpy(), sizes, valid,
+                  osp.join(args.work_dir, "videos", args.out_name), args.stills,
+                  text if args.label else None, header, small_note)
+
+
+@torch.no_grad()
+def render_labels(model, video_view, lab, sizes, valid, out, stills, text, header,
+                  small_note="too small"):
+    """Render every train frame as input | fg Gaussians coloured by `lab`.
+    Valid labels get distinct colours by size rank, invalid dark grey, bg mid grey."""
+    device = model.fg.params["means"].device
+    num = len(sizes)
     order = np.argsort(-sizes)
-    palette = np.full((bones.num_bones, 3), 0.25)  # invalid (too small): dark grey
+    palette = np.full((num, 3), 0.25)  # invalid (too small): dark grey
     rng = np.random.default_rng(0)
     rank = 0
     legend = []
@@ -117,31 +133,27 @@ def main(args: Args):
         legend.append(f"bone {b:>5}  size {sizes[b]:>6}  rgb {rgb255}")
         rank += 1
     n_small = int((~valid).sum())
-    legend.append(f"{n_small} bones smaller than n_min={args.prior.bone_n_min}: dark grey "
+    legend.append(f"{n_small} bones {small_note}: dark grey "
                   f"({int(sizes[~valid].sum())} Gaussians); background: mid grey")
 
-    lab = bones.labels.cpu().numpy()
     colors = torch.from_numpy(palette[lab]).float().to(device)
     colors = torch.cat([colors, torch.full((model.bg.num_gaussians, 3), 0.5, device=device)])
 
-    out = osp.join(args.work_dir, "videos", args.out_name)
-    text = f"epoch {ckpt.get('epoch', '?')} | {int(valid.sum())} bones"
     os.makedirs(out, exist_ok=True)
     frames = []
     for i, batch in enumerate(tqdm(DataLoader(video_view, batch_size=1), desc="Rendering bones")):
         t, w2c, K, img = (batch[k][0].to(device) for k in ("ts", "w2cs", "Ks", "imgs"))
         r = model.render(t, w2c[None], K[None], img.shape[-2::-1], colors_override=colors)
         frame = (torch.cat([img, r["img"][0]], dim=1).clamp(0, 1) * 255).to(torch.uint8).cpu().numpy()
-        if args.label:
+        if text:
             frame = draw_label(frame, text)
         frames.append(frame)
-        if i in args.stills:
+        if i in stills:
             iio.imwrite(osp.join(out, f"frame_{i:04d}.png"), frame)
     fps = getattr(video_view.dataset, "fps", 15.0)
     iio.mimwrite(osp.join(out, "bones.mp4"), make_video_divisble(np.stack(frames)), fps=fps)
     with open(osp.join(out, "legend.txt"), "w") as f:
-        f.write(f"tau={args.prior.bone_tau} n_min={args.prior.bone_n_min} "
-                f"bones={bones.num_bones} valid={int(valid.sum())}\n" + "\n".join(legend) + "\n")
+        f.write(header + "\n" + "\n".join(legend) + "\n")
     print("\n".join(legend[:16]))
     guru.info(f"wrote {out}/bones.mp4, stills and legend.txt")
 
