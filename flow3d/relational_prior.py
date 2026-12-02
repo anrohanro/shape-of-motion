@@ -26,6 +26,8 @@ from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 from torch import Tensor
 
+from flow3d.motion_bones import MotionBoneParams, discover_motion_bones
+
 # Joint classes (doc section 6 table).
 JOINT_RIGID, JOINT_SLIDE, JOINT_HINGE, JOINT_BALL, JOINT_NONE = range(5)
 JOINT_NAMES = ["rigid", "slide", "hinge", "ball", "none"]
@@ -157,7 +159,6 @@ def extract_bones(
     m_adj: int,
 ) -> Bones:
     """Bones = connected components of kNN edges with ||w_i - w_j||_1 <= tau."""
-    device = w.device
     n = w.shape[0]
     e = edges.cpu().numpy()
     ei, ej = e[:, 0], e[:, 1]
@@ -168,8 +169,21 @@ def extract_bones(
     labels = _absorb_small(labels, ei, ej, n_min)
     m = int(labels.max()) + 1 if n > 0 else 0
     sizes = np.bincount(labels, minlength=m)
-    valid = sizes >= n_min
+    return bones_from_labels(labels, sizes >= n_min, edges, means, m_adj)
 
+
+@torch.no_grad()
+def bones_from_labels(
+    labels: np.ndarray, valid: np.ndarray, edges: Tensor, means: Tensor, m_adj: int
+) -> Bones:
+    """Bones structure (sizes, boundary, adjacent valid pairs, boundary centroids)
+    from given per-Gaussian labels and a per-bone validity mask."""
+    device = means.device
+    n = labels.shape[0]
+    m = int(labels.max()) + 1 if n > 0 else 0
+    sizes = np.bincount(labels, minlength=m)
+    e = edges.cpu().numpy()
+    ei, ej = e[:, 0], e[:, 1]
     la, lb = labels[ei], labels[ej]
     cut = la != lb
     boundary = np.zeros(n, dtype=bool)
@@ -270,6 +284,69 @@ def bone_consistency(
     loss = (torch.sqrt(d * d + eps * eps) - eps).sum(-1).mean()
     spread = d.detach().abs().sum(-1).mean()
     return loss, spread
+
+
+# --------------------------------------------------------------------------- #
+# Motion bones: stability across rebuilds, within-bone rigidity
+# --------------------------------------------------------------------------- #
+def match_bones(
+    prev_idx: np.ndarray, prev_lab: np.ndarray, new_idx: np.ndarray, new_lab: np.ndarray,
+    num_new: int, iou_min: float,
+) -> tuple[float, np.ndarray]:
+    """Compare two bone labelings of (partly) the same Gaussians.
+
+    Returns (adjusted Rand index on the common Gaussians, (num_new,) bool: new bone
+    has a previous bone with IoU >= iou_min on the common Gaussians)."""
+    from sklearn.metrics import adjusted_rand_score
+
+    common, ip, inew = np.intersect1d(prev_idx, new_idx, return_indices=True)
+    matched = np.zeros(num_new, dtype=bool)
+    if common.size < 2:
+        return 0.0, matched
+    x, y = prev_lab[ip], new_lab[inew]
+    ari = float(adjusted_rand_score(x, y))
+    for b in np.unique(y):
+        mb = y == b
+        best = max(((mb & (x == c)).sum() / (mb | (x == c)).sum()) for c in np.unique(x[mb]))
+        matched[b] = best >= iou_min
+    return ari, matched
+
+
+@torch.no_grad()
+def same_bone_pairs(means: Tensor, idx: Tensor, labels: Tensor, k: int) -> Tensor:
+    """(P, 2) fg-index pairs: k nearest neighbours (canonical means) among `idx`
+    that share a bone label."""
+    if idx.numel() < 2:
+        return torch.zeros(0, 2, dtype=torch.long, device=means.device)
+    p = means[idx].detach().float().cpu().numpy()
+    kk = min(k + 1, idx.numel())
+    _, nb = cKDTree(p).query(p, k=kk)
+    i = np.repeat(np.arange(len(p)), kk - 1)
+    j = nb[:, 1:].reshape(-1)
+    lab = labels[idx].cpu().numpy()
+    keep = (i < j) & (lab[i] == lab[j])
+    pairs = np.stack([i[keep], j[keep]], 1)
+    return idx[torch.from_numpy(pairs).to(idx.device)]
+
+
+def rigidity_loss(
+    model, pairs: Tensor, num_frames: int, n_frames: int, eps: float
+) -> tuple[Tensor, Tensor]:
+    """Within-bone distance preservation over randomly sampled frames.
+
+    rel_ij(t) = (d_ij(t) - mean_t d_ij) / stopgrad(mean_t d_ij); loss = mean
+    Charbonnier(rel). Differentiable w.r.t. means, motion bases and motion weights.
+    Returns (loss, mean |rel|)."""
+    device = pairs.device
+    ts = torch.randint(0, num_frames, (max(n_frames, 2),), device=device)
+    uniq, inv = torch.unique(pairs.reshape(-1), return_inverse=True)
+    x, _ = model.compute_poses_fg(ts, uniq)  # (U, S, 3)
+    x = x[inv.reshape(-1, 2)]  # (P, 2, S, 3)
+    d = (x[:, 0] - x[:, 1]).norm(dim=-1)  # (P, S)
+    m = d.mean(1, keepdim=True)
+    rel = (d - m) / m.detach().clamp_min(1e-9)
+    loss = (torch.sqrt(rel * rel + eps * eps) - eps).mean()
+    return loss, rel.detach().abs().mean()
 
 
 # --------------------------------------------------------------------------- #
@@ -380,6 +457,14 @@ class RelationalPrior:
         self._warned_no_contact = False
         # Set by the trainer: densify/cull stop at this global step.
         self.stop_control_steps = 0
+        # Set by the trainer: (W, H) of training images (motion-bone visibility).
+        self.img_wh = None
+        # Motion-bone state.
+        self.mb_prev = None  # (member_idx np, member_labels np) of the previous rebuild
+        self.member_mask: Tensor | None = None  # (N,) Gaussians used for bone means
+        self.rigid_pairs: Tensor | None = None
+        self.enforcing = False  # motion bones: stable enough to enforce
+        self.bone_ari = float("nan")
 
     @property
     def use_tv(self) -> bool:
@@ -394,13 +479,30 @@ class RelationalPrior:
         return self.cfg.w_bone > 0
 
     @property
+    def use_rigid(self) -> bool:
+        return self.cfg.w_rigid > 0
+
+    @property
+    def motion_bones(self) -> bool:
+        return self.cfg.bone_source == "motion"
+
+    @property
     def enabled(self) -> bool:
-        return self.use_tv or self.use_joints or self.use_bone
+        return self.use_tv or self.use_joints or self.use_bone or self.use_rigid
+
+    def _mb_params(self) -> MotionBoneParams:
+        c = self.cfg
+        return MotionBoneParams(
+            opaque_thresh=c.mb_opaque_thresh, vis_tol=c.mb_vis_tol,
+            min_vis_frames=c.mb_min_vis_frames, num_patches=c.mb_num_patches,
+            merge_factor=c.mb_merge_factor, min_bone=c.mb_min_bone, seed=c.mb_seed,
+        )
 
     def mark_dirty(self):
         """Call after any op that reorders / resizes fg Gaussians."""
         self.dirty = True
         self.bones_dirty = True
+        self.mb_prev = None  # Gaussian indices changed: old labels can't be compared
 
     # ---------------------------------------------------------------- graph
     def _maybe_rebuild_knn(self, model, epoch: int):
@@ -442,13 +544,97 @@ class RelationalPrior:
         return cKDTree(bg)
 
     @torch.no_grad()
-    def rebuild_bones(self, model) -> Bones:
+    def _motion_bones(self, model, epoch: int) -> Bones:
+        """Motion-based bones + stability w.r.t. the previous rebuild."""
+        cfg = self.cfg
+        means = model.fg.params["means"]
+        if cfg.bone_labels_file:
+            return self._fixed_bones(model, epoch)
+        res = discover_motion_bones(model, self._mb_params(), self.img_wh)
+        idx = res.member_idx.cpu().numpy()
+        lab = res.member_labels.cpu().numpy()
+        n_mem = np.bincount(lab, minlength=res.num_bones)
+        if self.mb_prev is not None:
+            self.bone_ari, matched = match_bones(
+                *self.mb_prev, idx, lab, res.num_bones, cfg.stable_iou
+            )
+        else:
+            self.bone_ari, matched = float("nan"), np.zeros(res.num_bones, dtype=bool)
+        self.mb_prev = (idx, lab)
+        stable = matched & (n_mem >= cfg.stable_min_points)
+        if not self.enforcing and (
+            (np.isfinite(self.bone_ari) and self.bone_ari >= cfg.stable_ari)
+            or epoch >= cfg.enforce_fallback_epoch
+        ):
+            self.enforcing = True
+            guru.info(
+                f"[prior] motion bones: start enforcing at epoch {epoch} "
+                f"(ARI vs previous rebuild {self.bone_ari:.2f})"
+            )
+        labels = res.labels.cpu().numpy()
+        bones = bones_from_labels(labels, stable, self.edges, means, cfg.adj_min_edges)
+        member = torch.zeros(labels.shape[0], dtype=torch.bool, device=means.device)
+        member[res.member_idx] = True
+        self.member_mask = member
+        in_stable = res.member_idx[bones.valid[res.member_labels]]
+        self.rigid_pairs = same_bone_pairs(means, in_stable, bones.labels, cfg.rigid_k)
+        guru.info(
+            f"[prior] motion bones (epoch {epoch}): {res.num_bones} bones, "
+            f"{int(stable.sum())} stable, opaque members {len(idx)} "
+            f"sizes={sorted(n_mem.tolist(), reverse=True)[:10]} "
+            f"ARI={self.bone_ari:.2f} enforcing={self.enforcing} "
+            f"rigid_pairs={self.rigid_pairs.shape[0]}"
+        )
+        return bones
+
+    @torch.no_grad()
+    def _fixed_bones(self, model, epoch: int) -> Bones:
+        """Bones loaded from cfg.bone_labels_file (fixed partition, enforced at once).
+        Only the rigid neighbour pairs are recomputed (positions move a little)."""
+        cfg = self.cfg
+        means = model.fg.params["means"]
+        z = np.load(cfg.bone_labels_file)
+        labels = z["all_labels"]
+        if labels.shape[0] != means.shape[0]:
+            raise RuntimeError(
+                f"[prior] {cfg.bone_labels_file} has {labels.shape[0]} labels but the "
+                f"model has {means.shape[0]} fg Gaussians (different checkpoint?)"
+            )
+        idx = torch.from_numpy(z["opaque_idx"]).long().to(means.device)
+        lab = torch.from_numpy(z["opaque_labels"]).long().to(means.device)
+        n_mem = np.bincount(z["opaque_labels"], minlength=int(labels.max()) + 1)
+        stable = n_mem >= cfg.stable_min_points
+        self.enforcing, self.bone_ari = True, 1.0
+        bones = bones_from_labels(labels, stable, self.edges, means, cfg.adj_min_edges)
+        member = torch.zeros(labels.shape[0], dtype=torch.bool, device=means.device)
+        member[idx] = True
+        self.member_mask = member
+        in_stable = idx[bones.valid[lab]]
+        self.rigid_pairs = same_bone_pairs(means, in_stable, bones.labels, cfg.rigid_k)
+        guru.info(
+            f"[prior] fixed motion bones (epoch {epoch}) from {cfg.bone_labels_file}: "
+            f"{len(n_mem)} bones, {int(stable.sum())} enforced, opaque members "
+            f"{len(idx)} sizes={sorted(n_mem.tolist(), reverse=True)[:12]} "
+            f"rigid_pairs={self.rigid_pairs.shape[0]}"
+        )
+        return bones
+
+    @torch.no_grad()
+    def rebuild_bones(self, model, epoch: int = 0) -> Bones:
         cfg = self.cfg
         w = model.fg.get_coefs()
         means = model.fg.params["means"]
-        bones = extract_bones(
-            w, self.edges, means, cfg.bone_tau, cfg.bone_n_min, cfg.adj_min_edges
-        )
+        if self.motion_bones:
+            bones = self._motion_bones(model, epoch)
+        else:
+            bones = extract_bones(
+                w, self.edges, means, cfg.bone_tau, cfg.bone_n_min, cfg.adj_min_edges
+            )
+            if cfg.bone_opaque_only:
+                op = model.fg.get_opacities().reshape(-1) > cfg.mb_opaque_thresh
+                self.member_mask = op
+            else:
+                self.member_mask = None
         if cfg.static_contact and model.has_bg and bones.num_bones > 0:
             T = self.num_frames
             ts = torch.linspace(0, T - 1, steps=min(cfg.contact_frames, T))
@@ -491,7 +677,7 @@ class RelationalPrior:
                 "[prior] extracting bones while densify/cull is still active; "
                 "they will be re-extracted after every control step"
             )
-        self.bones = self.rebuild_bones(model)
+        self.bones = self.rebuild_bones(model, epoch)
         self.last_bone_epoch = epoch
         self.bones_dirty = False
         b = self.bones
@@ -509,7 +695,11 @@ class RelationalPrior:
         b = self.bones
         T = self.num_frames
         w = model.fg.get_coefs()
-        wbar = bone_mean_weights(w, b.labels, b.num_bones)
+        if self.member_mask is not None:  # opaque members only
+            wbar = bone_mean_weights(w[self.member_mask], b.labels[self.member_mask],
+                                     b.num_bones)
+        else:
+            wbar = bone_mean_weights(w, b.labels, b.num_bones)
         ts = torch.arange(T, device=w.device)
         tf = model.motion_bases.compute_transforms(ts, wbar)  # (M, T, 3, 4)
         R, t = tf[..., :3], tf[..., 3]
@@ -549,31 +739,55 @@ class RelationalPrior:
         want_tv = self.use_tv and epoch >= cfg.tv_start_epoch
         want_joint = self.use_joints and epoch >= cfg.joint_start_epoch
         want_bone = self.use_bone and epoch >= cfg.bone_start_epoch
-        if not (want_tv or want_joint or want_bone):
+        want_rigid = self.use_rigid and epoch >= cfg.bone_start_epoch
+        if not (want_tv or want_joint or want_bone or want_rigid):
             return total, stats
 
         self._maybe_rebuild_knn(model, epoch)
         stats["train/prior_num_edges"] = float(self.edges.shape[0])
 
-        if want_tv:
-            tv = charbonnier_tv(model.fg.get_coefs(), self.edges, cfg.tv_eps)
-            total = total + cfg.w_tv * tv
-            stats["train/tv_loss"] = tv.item()
-
-        if want_joint or want_bone:
+        if want_joint or want_bone or want_rigid:
             self._maybe_rebuild_bones(model, epoch, global_step)
             stats["train/num_bones"] = float(self.bones.num_bones)
             stats["train/num_valid_bones"] = float(self.bones.valid.sum())
             stats["train/num_joint_pairs"] = float(self.bones.pairs.shape[0])
+            if self.motion_bones:
+                stats["train/bone_ari"] = self.bone_ari
+                stats["train/bones_enforcing"] = float(self.enforcing)
+                if not self.enforcing:  # observe only: bones found, nothing enforced
+                    want_joint = want_bone = want_rigid = False
+
+        if want_tv:
+            edges = self.edges
+            if (cfg.tv_cut_at_bones and self.bones is not None
+                    and self.bones.labels.shape[0] == model.num_fg_gaussians
+                    and (self.enforcing or not self.motion_bones)):
+                lab = self.bones.labels
+                edges = edges[lab[edges[:, 0]] == lab[edges[:, 1]]]
+                stats["train/tv_edges_kept"] = float(edges.shape[0])
+            tv = charbonnier_tv(model.fg.get_coefs(), edges, cfg.tv_eps)
+            total = total + cfg.w_tv * tv
+            stats["train/tv_loss"] = tv.item()
 
         if want_bone:
-            bl, spread = bone_consistency(
-                model.fg.get_coefs(), self.bones.labels, self.bones.num_bones,
-                cfg.bone_eps,
-            )
-            total = total + cfg.w_bone * bl
-            stats["train/bone_loss"] = bl.item()
-            stats["train/bone_spread_l1"] = spread.item()
+            w = model.fg.get_coefs()
+            lab = self.bones.labels
+            sel = self.bones.valid[lab] if self.motion_bones else torch.ones_like(lab, dtype=torch.bool)
+            if self.member_mask is not None:
+                sel = sel & self.member_mask
+            if sel.any():
+                bl, spread = bone_consistency(w[sel], lab[sel], self.bones.num_bones,
+                                              cfg.bone_eps)
+                total = total + cfg.w_bone * bl
+                stats["train/bone_loss"] = bl.item()
+                stats["train/bone_spread_l1"] = spread.item()
+
+        if want_rigid and self.rigid_pairs is not None and self.rigid_pairs.shape[0] > 0:
+            rl, rel = rigidity_loss(model, self.rigid_pairs, self.num_frames,
+                                    cfg.rigid_frames, cfg.rigid_eps)
+            total = total + cfg.w_rigid * rl
+            stats["train/rigid_loss"] = rl.item()
+            stats["train/rigid_rel_stretch"] = rel.item()
 
         if want_joint:
             if self.bones.pairs.shape[0] > 0:

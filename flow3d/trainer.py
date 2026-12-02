@@ -499,6 +499,7 @@ class Trainer:
         # Relational motion priors (TV on weights, joints between bones).
         prior_stats = {}
         if self.prior is not None:
+            self.prior.img_wh = (int(W), int(H))  # for motion-bone visibility
             prior_loss, prior_stats = self.prior.loss(
                 self.model, self.epoch, self.global_step
             )

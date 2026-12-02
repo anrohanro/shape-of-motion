@@ -42,8 +42,6 @@ import torch
 import tyro
 import yaml
 from loguru import logger as guru
-from scipy.sparse import coo_matrix
-from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 from torch.utils.data import DataLoader
 
@@ -54,6 +52,14 @@ from flow3d.configs import PriorConfig  # noqa: E402
 from flow3d.data import get_train_val_datasets  # noqa: E402
 from flow3d.relational_prior import RelationalPrior, robust_extent  # noqa: E402
 from flow3d.scene_model import SceneModel  # noqa: E402
+from flow3d.motion_bones import (  # noqa: E402
+    connectivity_split,
+    fg_trajectories,
+    fit,
+    point_residual,
+    seg_score,
+    unify_bones,
+)
 from render_bones import render_labels  # noqa: E402
 from render_train_videos import guess_data_cls  # noqa: E402
 
@@ -110,18 +116,6 @@ class Args:
     prior: PriorConfig = field(default_factory=PriorConfig)
 
 
-def fg_trajectories(model: SceneModel, inds: torch.Tensor | None = None,
-                    chunk: int = 32) -> torch.Tensor:
-    """(n, T, 3) world positions of the fg Gaussians `inds` (default all)."""
-    T = model.num_frames
-    outs = []
-    for s in range(0, T, chunk):
-        ts = torch.arange(s, min(s + chunk, T), device=model.fg.params["means"].device)
-        m, _ = model.compute_poses_fg(ts, inds)
-        outs.append(m)
-    return torch.cat(outs, dim=1)
-
-
 @torch.no_grad()
 def visibility(model, video_view, X: torch.Tensor, tol: float) -> torch.Tensor:
     """(n, T) bool: point inside the image and not behind the rendered depth."""
@@ -143,54 +137,6 @@ def visibility(model, video_view, X: torch.Tensor, tol: float) -> torch.Tensor:
         d[inside] = depth[v[inside], u[inside]]
         V[:, t] = inside & (z <= d + tol)
     return V
-
-
-def kabsch_w(P: torch.Tensor, Y: torch.Tensor, w: torch.Tensor):
-    """Per frame: rigid (R_t, t_t) minimising sum_i w_it |R_t P_i + t_t - Y_it|^2.
-    P (n,3) rest positions, Y (n,T,3), w (n,T). Returns R (T,3,3), t (T,3)."""
-    w = w + 1e-4  # every frame stays well-posed
-    ws = w.sum(0)  # (T,)
-    cp = torch.einsum("nt,nc->tc", w, P) / ws[:, None]
-    cy = torch.einsum("nt,ntc->tc", w, Y) / ws[:, None]
-    Pc = P[:, None] - cp[None]
-    Yc = Y - cy[None]
-    H = torch.einsum("nt,ntc,ntd->tcd", w, Pc, Yc)
-    U, _, Vh = torch.linalg.svd(H.double())
-    d = torch.sign(torch.linalg.det(Vh.transpose(1, 2) @ U.transpose(1, 2)))
-    D = torch.diag_embed(torch.stack([torch.ones_like(d), torch.ones_like(d), d], -1))
-    R = (Vh.transpose(1, 2) @ D @ U.transpose(1, 2)).float()
-    t = cy - torch.einsum("tcd,td->tc", R, cp)
-    return R, t
-
-
-def rest_positions(Y, w, R, t):
-    """Best rest position per point given the motion: weighted mean of R_t^T (y - t_t)."""
-    back = torch.einsum("tdc,ntd->ntc", R, Y - t[None])  # R^T (y - t)
-    ww = w + 1e-6
-    return (ww[..., None] * back).sum(1) / ww.sum(1, keepdim=True)
-
-
-def point_residual(Y, w, R, t):
-    """Per-point RMS (over visible frames) error of the best-fitting rest position."""
-    P = rest_positions(Y, w, R, t)
-    pred = torch.einsum("tcd,nd->ntc", R, P) + t[None]
-    e2 = (pred - Y).pow(2).sum(-1)
-    ww = w + 1e-6
-    return ((ww * e2).sum(1) / ww.sum(1)).sqrt()
-
-
-def fit(Y, w, iters):
-    """Rigid motion of a set of points: alternate Kabsch <-> rest positions."""
-    ref = int(w.sum(0).argmax())
-    P = Y[:, ref].clone()
-    for _ in range(iters):
-        R, t = kabsch_w(P, Y, w)
-        P = rest_positions(Y, w, R, t)
-    return R, t, point_residual(Y, w, R, t)
-
-
-def seg_score(r: torch.Tensor) -> float:
-    return float(r.pow(2).mean().sqrt())
 
 
 def smooth(labels: torch.Tensor, nbr: torch.Tensor) -> torch.Tensor:
@@ -242,204 +188,6 @@ def try_split(Y, w, a: Args):
         if best is None or sc < best[0]:
             best = (sc, lab.clone())
     return best
-
-
-def stay_links(Y, w, a: Args, factor: float | None = None, min_frac: float | None = None):
-    """kNN links (at the most-visible frame) and whether each stays close over time."""
-    n = Y.shape[0]
-    ref = int(w.sum(0).argmax())
-    p = Y[:, ref].cpu().numpy()
-    _, nb = cKDTree(p).query(p, k=a.link_k + 1)
-    i = np.repeat(np.arange(n), a.link_k)
-    j = nb[:, 1:].reshape(-1)
-    keep = i < j
-    i, j = i[keep], j[keep]
-    ii, jj = torch.from_numpy(i).to(Y.device), torch.from_numpy(j).to(Y.device)
-    d = (Y[ii] - Y[jj]).norm(dim=-1)  # (E, T) link length over time
-    both = (w[ii] > 0) & (w[jj] > 0)
-    use = torch.where(both.sum(1, keepdim=True) >= a.min_vis_frames, both,
-                      torch.ones_like(both))  # rarely co-visible: judge on all frames
-    d_ref = d[:, ref].median()
-    factor = a.link_factor if factor is None else factor
-    min_frac = a.link_frac if min_frac is None else min_frac
-    close = (d <= factor * d_ref) & use
-    frac = close.sum(1) / use.sum(1).clamp_min(1)
-    return i, j, (frac >= min_frac).cpu().numpy(), nb, p, float(d_ref)
-
-
-def kmeans(F: torch.Tensor, k: int, iters: int = 30, seed: int = 0) -> torch.Tensor:
-    g = torch.Generator(device="cpu").manual_seed(seed)
-    C = F[torch.randperm(F.shape[0], generator=g)[:k].to(F.device)].clone()
-    for _ in range(iters):
-        lab = torch.cdist(F, C).argmin(1)
-        for c in range(k):
-            m = lab == c
-            if m.any():
-                C[c] = F[m].mean(0)
-    return torch.cdist(F, C).argmin(1)
-
-
-def unify_bones(Y, w, a: Args, size: float, log):
-    """MotionSplicer-style part discovery: over-segment, then unify by relative motion."""
-    n, T = Y.shape[:2]
-    # -- over-segmentation: k-means on (sub-sampled) trajectories, so a patch is a set of
-    #    points that stay together over the whole video (left/right limbs that ever come
-    #    apart cannot share a patch)
-    step = max(1, T // 30)
-    lab = kmeans(Y[:, ::step].reshape(n, -1), min(a.num_patches, n // a.min_patch),
-                 seed=a.seed).cpu().numpy()
-    # neighbours for unification: links that are close in at least adj_frac of frames
-    i, j, stays, nb, p, _ = stay_links(Y, w, a, a.adj_factor, a.adj_frac)
-    for _ in range(5):  # tiny patches -> most common neighbouring patch
-        sz = np.bincount(lab, minlength=lab.max() + 1)
-        tiny = np.nonzero(sz[lab] < a.min_patch)[0]
-        if len(tiny) == 0:
-            break
-        for r in tiny:
-            row = lab[nb[r, 1:]]
-            row = row[sz[row] >= a.min_patch]
-            if len(row):
-                lab[r] = np.bincount(row).argmax()
-    groups = {int(g): torch.from_numpy(np.nonzero(lab == g)[0]).to(Y.device)
-              for g in np.unique(lab)}
-
-    def rms(r):
-        return float(r.pow(2).mean().sqrt()) / size
-
-    own = {g: rms(fit(Y[idx], w[idx], a.fit_iters)[2]) for g, idx in groups.items()}
-    noise = float(np.median(list(own.values())))
-    thresh = a.merge_thresh if a.merge_thresh > 0 else a.merge_factor * noise
-    log.append(f"unify: {len(groups)} patches (noise floor = median patch residual "
-               f"{noise:.3f}); merge while relative-motion cost < {thresh:.3f}")
-
-    # adjacency = number of links that stay close over time between two groups
-    adj: dict[int, dict[int, int]] = {g: {} for g in groups}
-    ok = stays & (lab[i] != lab[j])
-    for x, y in zip(lab[i[ok]], lab[j[ok]]):
-        x, y = int(x), int(y)
-        adj[x][y] = adj[x].get(y, 0) + 1
-        adj[y][x] = adj[y].get(x, 0) + 1
-
-    def cost(ga, gb):
-        """Relative motion of two groups: fit ONE rigid motion to both, then the RMS
-        error of the worse-explained group (so a small part next to a big one is not
-        swallowed just because it barely changes the big one's error)."""
-        ia, ib = groups[ga], groups[gb]
-        idx = torch.cat([ia, ib])
-        R, t, _ = fit(Y[idx], w[idx], a.fit_iters)
-        r = point_residual(Y[idx], w[idx], R, t)
-        ja, jb = rms(r[: len(ia)]), rms(r[len(ia):])
-        # extra error caused by sharing one motion (each group's own noise removed)
-        ea = max(ja * ja - own[ga] ** 2, 0.0) ** 0.5
-        eb = max(jb * jb - own[gb] ** 2, 0.0) ** 0.5
-        return max(ea, eb)
-
-    cache = {}
-    for x in adj:
-        for y, c in adj[x].items():
-            if x < y and c >= a.adj_links:
-                cache[(x, y)] = cost(x, y)
-    nxt = max(groups) + 1
-    merges = []
-    while cache:
-        (x, y), c = min(cache.items(), key=lambda kv: kv[1])
-        if c >= thresh:
-            break
-        merges.append((len(groups[x]), len(groups[y]), c))
-        groups[nxt] = torch.cat([groups.pop(x), groups.pop(y)])
-        own[nxt] = rms(fit(Y[groups[nxt]], w[groups[nxt]], a.fit_iters)[2])
-        nbrs = {}
-        for g in (x, y):
-            for z, cnt in adj.pop(g).items():
-                if z in (x, y):
-                    continue
-                nbrs[z] = nbrs.get(z, 0) + cnt
-                adj[z].pop(g, None)
-        adj[nxt] = nbrs
-        for z, cnt in nbrs.items():
-            adj[z][nxt] = cnt
-        cache = {k: v for k, v in cache.items() if x not in k and y not in k}
-        for z, cnt in nbrs.items():
-            if cnt >= a.adj_links:
-                cache[(min(z, nxt), max(z, nxt))] = cost(z, nxt)
-        nxt += 1
-    stop = min(cache.values()) if cache else float("nan")
-    log.append(f"unify: {len(merges)} merges -> {len(groups)} groups; cheapest remaining "
-               f"pair costs {stop:.3f}")
-    log.append("  last merges (sizes, cost): " + ", ".join(
-        f"{p_}+{q_}:{c_:.3f}" for p_, q_, c_ in merges[-8:]))
-    rem = sorted(cache.values())[:10]
-    log.append("  cheapest remaining costs: " + ", ".join(f"{c_:.3f}" for c_ in rem))
-
-    # small leftovers join the neighbour they move most like
-    while True:
-        small = [g for g in groups if len(groups[g]) < a.min_bone]
-        cands = [(g, z) for g in small for z, cnt in adj[g].items() if cnt > 0]
-        if not cands:
-            break
-        g, z = min(cands, key=lambda gz: cost(*gz))
-        groups[z] = torch.cat([groups[z], groups.pop(g)])
-        for y_, cnt in adj.pop(g).items():
-            if y_ == z:
-                continue
-            adj[z][y_] = adj[z].get(y_, 0) + cnt
-            adj[y_][z] = adj[y_].get(z, 0) + cnt
-            adj[y_].pop(g, None)
-        adj[z].pop(g, None)
-    out = torch.empty(n, dtype=torch.long, device=Y.device)
-    for k, g in enumerate(sorted(groups, key=lambda g: -len(groups[g]))):
-        out[groups[g]] = k
-    return out
-
-
-def connectivity_split(Y, w, labels, a: Args, log):
-    """Split every bone into pieces that stay connected over time; merge specks."""
-    n = Y.shape[0]
-    i, j, stays, nb, p, d_ref = stay_links(Y, w, a)
-    lab = labels.cpu().numpy()
-    same = lab[i] == lab[j]
-    log.append(f"connectivity: {len(i)} candidate links, {stays.mean():.0%} stay close "
-               f"(within {a.link_factor} x {d_ref:.4f} in >= {a.link_frac:.0%} of frames)")
-    e = stays & same
-    A = coo_matrix((np.ones(e.sum()), (i[e], j[e])), shape=(n, n))
-    _, comp = connected_components(A, directed=False)
-    sizes = np.bincount(comp)
-    # Connectivity only ever SPLITS a motion bone: each bone keeps its own points.
-    new = np.full(n, -1)
-    nxt = 0
-    for b in np.unique(lab):
-        mem = np.nonzero(lab == b)[0]
-        big_c = [c for c in np.unique(comp[mem]) if sizes[c] >= a.min_points]
-        if len(big_c) <= 1:  # nothing (or one piece) is clearly separate: keep whole
-            new[mem] = nxt
-            nxt += 1
-            continue
-        cid = {c: nxt + k for k, c in enumerate(big_c)}
-        for c, k in cid.items():
-            new[mem[comp[mem] == c]] = k
-        nxt += len(big_c)
-        # specks of this bone -> the piece of the SAME bone their neighbours belong to
-        for _ in range(50):
-            todo = mem[new[mem] < 0]
-            if len(todo) == 0:
-                break
-            changed = False
-            for r in todo:
-                row = new[nb[r, 1:]]
-                row = row[(row >= 0) & (lab[nb[r, 1:]] == b)]
-                if len(row):
-                    new[r] = np.bincount(row).argmax()
-                    changed = True
-            if not changed:
-                break
-        left = mem[new[mem] < 0]
-        if len(left):  # no labelled same-bone neighbour: nearest piece of this bone
-            done = mem[new[mem] >= 0]
-            _, q = cKDTree(p[done]).query(p[left], k=1)
-            new[left] = new[done][q]
-        sz = sorted([int((new == k).sum()) for k in cid.values()], reverse=True)
-        log.append(f"  motion bone {b} -> {len(big_c)} connected pieces {sz}")
-    return torch.from_numpy(new).to(Y.device)
 
 
 @torch.no_grad()

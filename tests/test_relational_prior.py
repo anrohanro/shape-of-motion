@@ -31,9 +31,13 @@ from flow3d.relational_prior import (  # noqa: E402
     charbonnier_tv,
     classify_joint,
     extract_bones,
+    match_bones,
     merge_score,
+    rigidity_loss,
+    same_bone_pairs,
     solve_joint,
 )
+from flow3d.motion_bones import MotionBoneParams, discover_motion_bones  # noqa: E402
 from flow3d.scene_model import SceneModel  # noqa: E402
 from flow3d.transforms import rmat_to_cont_6d  # noqa: E402
 
@@ -499,6 +503,138 @@ def test_bone_term_end_to_end_alone_and_stale_labels():
     loss, stats = prior.loss(model, epoch=0, global_step=10**6)
     assert prior.bones.labels.shape[0] == model.num_fg_gaussians
     assert torch.isfinite(loss)
+
+
+# --------------------------------------------------------------------------- #
+# Motion bones (bone_source="motion"), stability, rigidity
+# --------------------------------------------------------------------------- #
+def _body_scene(n_per=400, T=24, seed=3):
+    """Torso + two arms on either side. Both arms follow the SAME motion (basis 1),
+    the torso another (basis 0): motion alone cannot tell the arms apart, only the
+    gap between them can. All Gaussians opaque."""
+    g = torch.Generator().manual_seed(seed)
+    parts = []
+    for x0 in (-0.55, 0.0, 0.55):  # left arm, torso, right arm
+        pts = torch.rand(n_per, 3, generator=g) * torch.tensor([0.5, 0.5, 0.2])
+        pts[:, 0] += x0
+        parts.append(pts)
+    means = torch.cat(parts)
+    n = means.shape[0]
+    truth = torch.arange(3).repeat_interleave(n_per)  # 0 left arm, 1 torso, 2 right arm
+    logits = torch.full((n, 2), -10.0)
+    logits[truth == 1, 0] = 10.0
+    logits[truth != 1, 1] = 10.0
+    R0 = roma.rotvec_to_rotmat(torch.linspace(0, 0.6, T)[:, None] * torch.tensor([[0.0, 1.0, 0.0]]))
+    R1 = roma.rotvec_to_rotmat(torch.randn(T, 3, generator=g) * 0.5)
+    rots = torch.stack([rmat_to_cont_6d(R0), rmat_to_cont_6d(R1)])
+    transls = torch.zeros(2, T, 3)
+    transls[1] = torch.randn(T, 3, generator=g) * 0.2
+    fg = GaussianParams(
+        means, torch.randn(n, 4, generator=g), torch.full((n, 3), -4.0),
+        torch.zeros(n, 3), torch.full((n,), 5.0), motion_coefs=logits,
+    )
+    Ks = torch.eye(3)[None].repeat(T, 1, 1)
+    w2cs = torch.eye(4)[None].repeat(T, 1, 1)
+    return SceneModel(Ks, w2cs, fg, MotionBases(rots, transls), None, None), truth
+
+
+def _purity(labels, truth):
+    """Each found bone's share of its majority true part, and #bones."""
+    lab = labels.cpu().numpy()
+    tr = truth.numpy()
+    pure = [np.bincount(tr[lab == b]).max() / (lab == b).sum() for b in np.unique(lab)]
+    return min(pure), len(np.unique(lab))
+
+
+def test_motion_bones_separate_parts_and_same_motion_arms():
+    model, truth = _body_scene()
+    res = discover_motion_bones(model, MotionBoneParams(), img_wh=None)
+    pmin, nb = _purity(res.labels, truth)
+    assert nb == 3 and pmin > 0.95, (nb, pmin, res.log)
+    # every true part is (mostly) one bone
+    for k in range(3):
+        lab = res.labels[truth == k]
+        assert (lab == lab.mode().values).float().mean() > 0.95
+
+
+def test_match_bones_ari_and_iou():
+    idx = np.arange(300)
+    lab = np.repeat([0, 1, 2], 100)
+    ari, m = match_bones(idx, lab, idx, (lab + 1) % 3, 3, 0.5)  # renamed labels
+    assert abs(ari - 1) < 1e-9 and m.all()
+    rng = np.random.default_rng(0)
+    ari, m = match_bones(idx, lab, idx, rng.integers(0, 3, 300), 3, 0.5)
+    assert ari < 0.1 and not m.any()
+    # partial overlap of Gaussian sets is fine
+    ari, m = match_bones(idx[:200], lab[:200], idx[50:], lab[50:], 3, 0.5)
+    assert abs(ari - 1) < 1e-9 and m[:2].all()
+    assert not m[2]  # bone 2 has no Gaussian in common with the previous rebuild
+
+
+def test_rigidity_loss_zero_for_rigid_and_grads_when_stretching():
+    model, truth = _body_scene(n_per=150)
+    idx = torch.arange(model.num_fg_gaussians)
+    pairs = same_bone_pairs(model.fg.params["means"], idx, truth, k=6)
+    assert pairs.shape[0] > 0 and (truth[pairs[:, 0]] == truth[pairs[:, 1]]).all()
+    loss, rel = rigidity_loss(model, pairs, model.num_frames, 6, 0.01)
+    assert loss.item() < 1e-3 and rel.item() < 1e-4, (loss, rel)  # one-hot -> rigid
+    with torch.no_grad():  # torso members blend the two bases unevenly -> stretch
+        c = model.fg.params["motion_coefs"]
+        tor = torch.nonzero(truth == 1).squeeze(-1)
+        c[tor, 1] = torch.linspace(-10, 10, tor.numel())
+    loss, rel = rigidity_loss(model, pairs, model.num_frames, 6, 0.01)
+    assert loss.item() > 1e-3 and rel.item() > 1e-3, (loss, rel)
+    loss.backward()
+    for name in ("motion_coefs", "means"):
+        gr = model.fg.params[name].grad
+        assert gr is not None and torch.isfinite(gr).all() and gr.abs().sum() > 0, name
+
+
+def test_motion_prior_observe_then_enforce_end_to_end():
+    model, truth = _body_scene()
+    cfg = PriorConfig(
+        bone_source="motion", w_tv=0.1, tv_cut_at_bones=True, w_bone=0.01,
+        bone_opaque_only=True, w_rigid=0.1, w_joint=0.1, w_hinge=0.01,
+        bone_start_epoch=0, joint_start_epoch=0, bone_every_epochs=1,
+        stable_min_points=50, adj_min_edges=5, enforce_fallback_epoch=10**6,
+    )
+    prior = RelationalPrior(cfg, model.num_frames)
+    # 1st rebuild: no history -> observe only (nothing but TV)
+    loss, st = prior.loss(model, epoch=0, global_step=10**6)
+    assert not prior.enforcing and st["train/bones_enforcing"] == 0.0
+    assert "train/bone_loss" not in st and "train/rigid_loss" not in st
+    assert "train/joint_loss" not in st and "train/tv_loss" in st
+    assert "train/tv_edges_kept" not in st  # no cut while only observing
+    # 2nd rebuild agrees with the 1st -> enforce on the 3 stable bones
+    loss, st = prior.loss(model, epoch=1, global_step=10**6)
+    assert prior.enforcing and st["train/bone_ari"] > 0.99, st
+    assert st["train/num_valid_bones"] == 3, st
+    for k in ("train/bone_loss", "train/rigid_loss", "train/tv_edges_kept"):
+        assert k in st, (k, st)
+    assert st["train/tv_edges_kept"] < st["train/prior_num_edges"]
+    assert st["train/num_joint_pairs"] >= 2  # torso-left arm, torso-right arm
+    assert torch.isfinite(loss) and loss.item() >= 0
+    loss.backward()
+    gr = model.motion_bases.params["rots"].grad
+    assert gr is not None and torch.isfinite(gr).all()
+    # densify/cull afterwards: history is dropped, enforcement stays on
+    prior.mark_dirty()
+    assert prior.mb_prev is None
+    loss, st = prior.loss(model, epoch=2, global_step=10**6)
+    assert prior.enforcing and np.isnan(st["train/bone_ari"])
+    assert st["train/num_valid_bones"] == 0  # unmatched right after a reset
+
+
+def test_motion_prior_fallback_epoch_starts_enforcing():
+    model, _ = _body_scene(n_per=200)
+    cfg = PriorConfig(bone_source="motion", w_rigid=0.1, bone_start_epoch=0,
+                      bone_every_epochs=1, stable_ari=1.1,  # never reached
+                      enforce_fallback_epoch=1, stable_min_points=50)
+    prior = RelationalPrior(cfg, model.num_frames)
+    prior.loss(model, epoch=0, global_step=10**6)
+    assert not prior.enforcing
+    _, st = prior.loss(model, epoch=1, global_step=10**6)
+    assert prior.enforcing and "train/rigid_loss" in st
 
 
 def test_checkpoint_back_compat():

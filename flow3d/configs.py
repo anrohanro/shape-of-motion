@@ -101,6 +101,45 @@ class PriorConfig:
     contact_dist_factor: float = 2.0
     contact_frames: int = 8
 
+    # ---- How bones are found.
+    # "weights": connected components of kNN edges with ||dw||_1 <= bone_tau (original).
+    # "motion":  bottom-up motion-based bones (flow3d/motion_bones.py, MotionSplicer-
+    #            style unify). Discovery starts at bone_start_epoch / joint_start_epoch,
+    #            the bone / rigidity / joint terms only once bones are stable (below).
+    bone_source: str = "weights"
+    mb_opaque_thresh: float = 0.5
+    mb_vis_tol: float = 0.1
+    mb_min_vis_frames: int = 10
+    mb_num_patches: int = 120
+    mb_merge_factor: float = 2.0
+    mb_min_bone: int = 30
+    mb_seed: int = 0
+    # Motion bones: enforcement starts once two consecutive rebuilds agree
+    # (adjusted Rand index >= stable_ari) or at enforce_fallback_epoch. Only
+    # "stable" bones (overlap IoU >= stable_iou with a bone of the previous rebuild,
+    # >= stable_min_points members) get the bone / rigidity / joint terms.
+    stable_ari: float = 0.7
+    stable_iou: float = 0.5
+    stable_min_points: int = 100
+    enforce_fallback_epoch: int = 250
+    # Bone term only on opaque Gaussians (opacity > mb_opaque_thresh); the bone mean
+    # is then taken over opaque members only (transparent filler can't dominate it).
+    bone_opaque_only: bool = False
+    # Within-bone rigidity: neighbouring opaque Gaussians of the same bone keep their
+    # distance. Charbonnier on (d_ij(t) - mean_t d_ij) / mean_t d_ij over rigid_frames
+    # random frames per step, rigid_k nearest neighbours per Gaussian.
+    w_rigid: float = 0.0
+    rigid_k: int = 8
+    rigid_frames: int = 4
+    rigid_eps: float = 0.01
+    # TV only inside bones (no smoothing across bone boundaries -> sharp steps at joints).
+    tv_cut_at_bones: bool = False
+    # Fixed motion bones: labels.npz written by scripts/split_bones_by_motion.py on a
+    # checkpoint with the SAME fg Gaussians (e.g. the one training resumes from). Bones
+    # are loaded instead of discovered, never change, and are enforced immediately
+    # (bones with >= stable_min_points opaque members). Needs bone_source="motion".
+    bone_labels_file: str = ""
+
 
 @dataclass
 class OptimizerConfig:
