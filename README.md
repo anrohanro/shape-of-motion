@@ -83,7 +83,7 @@ paper-windmill uses `long_baseline`, `long_tv0.1` (TV only), `long_tv0.1_joint` 
 ## Installation
 
 ```bash
-git clone --recurse-submodules -b relational-priors https://github.com/anrohanro/shape-of-motion
+git clone --recurse-submodules https://github.com/anrohanro/shape-of-motion
 cd shape-of-motion
 ```
 
